@@ -18,9 +18,12 @@ def qProduct(p, q):
     qnew.z = p.w*q.z + p.x*q.y - p.y*q.x + p.z*q.w
     return qnew
 
-def qNormalize(q):
+def qNorm(q):
     norm = np.sqrt(q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z)
     return norm
+
+# Backward-compatible alias: returns the norm, does not normalize.
+qNormalize = qNorm
 
 def qConjugate(p):
     q = Quaternion()
@@ -31,18 +34,22 @@ def qConjugate(p):
     return q
 
 def qInverse(p):
-    qInv = Quaternion()
-    qInv = qConjugate(p)/qNormalize(p)
+    # q^-1 = q* / |q|^2
+    qInv = qdiv(qConjugate(p), qNorm(p)**2)
     return qInv
 
 def q2Angle(q):
-    angle = 2.0*np.arccos(q.w)
+    angle = 2.0*np.arccos(np.clip(q.w, -1.0, 1.0))
     return angle
 
 def q2axis(q):
     angle = q2Angle(q)
-    norm = 1.0/np.sin(angle/2.0)
     axis = np.zeros((3))
+    s = np.sin(angle/2.0)
+    if abs(s) < 1E-12:
+        # No rotation: axis is undefined, return zero vector
+        return axis
+    norm = 1.0/s
     axis[0] = q.x*norm
     axis[1] = q.y*norm
     axis[2] = q.z*norm
@@ -52,11 +59,11 @@ def q2matrix(q):
     matrix = np.zeros((3,3))
 
     matrix[0,0] = 1.0 - 2.0 * ( q.y*q.y + q.z*q.z )
-    matrix[0,1] =       2.0 * ( q.x*q.y - q.w*q.y )
-    matrix[0,2] =       2.0 * ( q.x*q.z + q.w*q.z )
+    matrix[0,1] =       2.0 * ( q.x*q.y - q.w*q.z )
+    matrix[0,2] =       2.0 * ( q.x*q.z + q.w*q.y )
     matrix[1,0] =       2.0 * ( q.x*q.y + q.w*q.z )
     matrix[1,1] = 1.0 - 2.0 * ( q.x*q.x + q.z*q.z )
-    matrix[1,2] =       2.0 * ( q.y*q.z + q.w*q.x )
+    matrix[1,2] =       2.0 * ( q.y*q.z - q.w*q.x )
     matrix[2,0] =       2.0 * ( q.x*q.z - q.w*q.y )
     matrix[2,1] =       2.0 * ( q.y*q.z + q.w*q.x )
     matrix[2,2] = 1.0 - 2.0 * ( q.x*q.x + q.y*q.y )
@@ -64,6 +71,8 @@ def q2matrix(q):
     return matrix
 
 def q2DCM(q):
+    # Active rotation matrix (v' = R v), same as q2matrix.
+    # Note: the MathWorks DCM below is the transpose of this matrix (frame rotation).
     # https://www.mathworks.com/help/aeroblks/quaternionstodirectioncosinematrix.html
     matrix = np.zeros((3,3))
 
@@ -82,11 +91,12 @@ def q2DCM(q):
     return matrix
 
 def q_plus_s(q, s):
+    # Adding a scalar only changes the scalar (w) part
     qn = Quaternion()
     qn.w = q.w + s
-    qn.x = q.x + s
-    qn.y = q.y + s
-    qn.z = q.z + s
+    qn.x = q.x
+    qn.y = q.y
+    qn.z = q.z
     return qn
 
 def q_plus_q(p, q):
@@ -98,11 +108,12 @@ def q_plus_q(p, q):
     return qn
 
 def q_minus_s(q, r):
+    # Subtracting a scalar only changes the scalar (w) part
     qn = Quaternion()
     qn.w = q.w - r
-    qn.x = q.x - r
-    qn.y = q.y - r
-    qn.z = q.z - r
+    qn.x = q.x
+    qn.y = q.y
+    qn.z = q.z
     return qn
 
 def s_times_q(r, q):
@@ -179,59 +190,28 @@ def rotate_au(vVec, angle, uVec):
     return v
 
 def rotate_a(vec, da):
-    normda = np.sqrt(da[0]**2 + da[1]**2 + da[2]**2)
-    v = rotate_q( vec, rot2q( normda, da ) )
+    # vec2q handles da = 0 (no rotation) without dividing by zero
+    v = rotate_q( vec, vec2q( da ) )
     return v
 
 # The following is from wikipediea...
 # https://en.wikipedia.org/wiki/Conversion_between_quaternions_and_Euler_angles
 def euler2quat(Attitude, iEuler):
-    q1 = Quaternion()
-    q2 = Quaternion()
-    q3 = Quaternion()
-    q  = Quaternion()
-
+    # iEuler gives the rotation axis for each angle: 1 = X, 2 = Y, 3 = Z.
+    # Attitude[i] is the angle about axis iEuler[i].
+    # Result is q = q(iEuler[0]) * q(iEuler[1]) * q(iEuler[2]),
+    # e.g. iEuler = [3,2,1] gives the Z-Y-X (yaw-pitch-roll) sequence.
+    axes = {1: (1.0, 0.0, 0.0),
+            2: (0.0, 1.0, 0.0),
+            3: (0.0, 0.0, 1.0)}
     for i in range(3):
-        if iEuler[i] == 1:
-            ThetaX = Attitude[i]
-        elif iEuler[i] == 2:
-            ThetaY = Attitude[i]
-        elif iEuler[i] == 3:
-            ThetaZ = Attitude[i]
-        else:
-            import sys
-            sys.stop(f'Error!! invalid value of iEuler({i})={iEuler[i]}')
+        if iEuler[i] not in axes:
+            raise ValueError(f'Error!! invalid value of iEuler[{i}]={iEuler[i]}, expected 1, 2 or 3')
 
-    q1.w = np.cos(ThetaX/2.0)
-    q1.x = np.sin(ThetaX/2.0)
-
-    q2.w = np.cos(ThetaY/2.0)
-    q2.y = np.sin(ThetaY/2.0)
-
-    q3.w = np.cos(ThetaZ/2.0)
-    q3.z = np.sin(ThetaZ/2.0)
-
-    for i in range(2,0,-1):
-        if iEuler[i] == 0:
-            if(i == 2):
-                q = q1
-            else:
-                q = qProduct(q1, q)
-                q = q_times_s(q, 1.0/qNormalize(q))
-
-        if iEuler[i] == 1:
-            if (i == 2):
-                q = q2
-            else:
-                q = qProduct(q2, q)
-                q = q_times_s(q, 1.0/qNormalize(q))
-
-        if iEuler[i] == 2:
-            if (i == 2):
-                q = q3
-            else:
-                q = qProduct(q3, q)
-                q = q_times_s(q, 1.0/qNormalize(q))
+    q = Quaternion()
+    for i in range(2, -1, -1):
+        q = qProduct(rot2q(Attitude[i], axes[iEuler[i]]), q)
+    q = q_times_s(q, 1.0/qNorm(q))
     return q
 
 def quat2euler(quat):
@@ -243,8 +223,7 @@ def quat2euler(quat):
 
     # Y-axis rotation
     t2 = 2.0*(quat.w*quat.y - quat.z*quat.x)
-    if (t2 >= 1.0):
-        t2 = +1.0
+    t2 = np.clip(t2, -1.0, 1.0)
     Yaw = np.arcsin(t2)
 
     # Z-axis rotation
